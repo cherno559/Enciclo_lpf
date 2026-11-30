@@ -28,10 +28,9 @@ ORDEN_RONDAS_PLAYOFF = [
 
 
 def _asignar_instancias(df: pd.DataFrame) -> pd.DataFrame:
-    """Crea la columna 'instancia' con Fecha N en fase regular y ronda por ventana de fechas en Playoffs."""
+    """Crea 'instancia' y 'ronda_nombre' con Fecha N en fase regular y ronda exacta en Playoffs."""
     out = df.copy()
 
-    # Base: Fecha N desde ronda_num si existe, sino fase
     if "ronda_num" in out.columns:
         ronda_num = pd.to_numeric(out["ronda_num"], errors="coerce")
         out["instancia"] = np.where(
@@ -42,29 +41,47 @@ def _asignar_instancias(df: pd.DataFrame) -> pd.DataFrame:
     else:
         out["instancia"] = out["fase"].astype(str)
 
-    if "es_playoff" not in out.columns or "fecha_dt" not in out.columns:
-        return out
-
-    mask_po = out["es_playoff"].fillna(False)
-    if not mask_po.any():
-        return out
-
-    partidos_po = (
-        out.loc[mask_po, ["match_id", "torneo", "fecha_dt"]]
-        .drop_duplicates("match_id")
-        .sort_values(["torneo", "fecha_dt", "match_id"])
-    )
-
-    for _, grp in partidos_po.groupby("torneo", sort=False):
-        bloques = (grp["fecha_dt"].dt.normalize().diff().dt.days.fillna(0) > 3).cumsum()
-        for idx_bloque, (_, sub) in enumerate(grp.groupby(bloques, sort=True)):
-            etiqueta = (
-                ORDEN_RONDAS_PLAYOFF[idx_bloque]
-                if idx_bloque < len(ORDEN_RONDAS_PLAYOFF)
-                else f"Ronda {idx_bloque + 1}"
+    if "es_playoff" in out.columns and "fecha_dt" in out.columns:
+        mask_po = out["es_playoff"].fillna(False)
+        if mask_po.any():
+            cols_po = ["match_id", "torneo", "fecha_dt"] + [
+                c for c in ["equipo", "rival"] if c in out.columns
+            ]
+            partidos_po = (
+                out.loc[mask_po, cols_po]
+                .drop_duplicates("match_id")
+                .sort_values(["torneo", "fecha_dt", "match_id"])
             )
-            out.loc[out["match_id"].isin(sub["match_id"]), "instancia"] = etiqueta
 
+            for _, grp in partidos_po.groupby("torneo", sort=False):
+                ronda_idx = 0
+                equipos_en_ronda = set()
+                fecha_prev = None
+
+                for _, row in grp.iterrows():
+                    fecha_act = row["fecha_dt"].normalize()
+                    eqs_partido = {
+                        row[c] for c in ["equipo", "rival"] if c in row and pd.notna(row[c])
+                    }
+
+                    # Nueva ronda si pasan > 2 días entre fechas o si un equipo vuelve a jugar
+                    if fecha_prev is not None and (
+                        (fecha_act - fecha_prev).days > 2
+                        or bool(equipos_en_ronda & eqs_partido)
+                    ):
+                        ronda_idx += 1
+                        equipos_en_ronda = set()
+
+                    etiqueta = (
+                        ORDEN_RONDAS_PLAYOFF[ronda_idx]
+                        if ronda_idx < len(ORDEN_RONDAS_PLAYOFF)
+                        else f"Ronda {ronda_idx + 1}"
+                    )
+                    out.loc[out["match_id"] == row["match_id"], "instancia"] = etiqueta
+                    equipos_en_ronda.update(eqs_partido)
+                    fecha_prev = fecha_act
+
+    out["ronda_nombre"] = out["instancia"]
     return out
 
 
@@ -79,7 +96,6 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     df = _asignar_instancias(df)
     df["posicion_desc"] = df["posicion"].map(MAPA_POSICIONES).fillna("Sin pos.")
 
-    # Rellenar con 0 métricas acumulables (manteniendo NaN donde no hay tracking/xG)
     cols_cero = [
         "minutesPlayed", "goals", "goalAssist", "totalShots", "onTargetScoringAttempt",
         "shotOffTarget", "blockedScoringAttempt", "bigChanceCreated", "bigChanceMissed",
@@ -94,7 +110,6 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
 
-    # Identificar ciclo del jugador en cada club (detecta transferencias entre Apertura y Clausura)
     df = df.sort_values(["jugador_id", "fecha_dt", "match_id"]).reset_index(drop=True)
     cambio_club = df.groupby("jugador_id")["equipo"].transform(lambda s: s != s.shift(1))
     df["ciclo_num"] = cambio_club.groupby(df["jugador_id"]).cumsum()
@@ -112,7 +127,6 @@ def _corregir_tandas_penales(df: pd.DataFrame, df_jug: pd.DataFrame) -> pd.DataF
     if df_jug.empty or "goals" not in df_jug.columns:
         return out
 
-    # En SofaScore, 'goals' de los jugadores solo cuenta goles en el partido (excluye tanda de penales)
     goles_jug = (
         df_jug.groupby(["match_id", "equipo"], as_index=False)["goals"]
         .sum()
@@ -120,7 +134,6 @@ def _corregir_tandas_penales(df: pd.DataFrame, df_jug: pd.DataFrame) -> pd.DataF
     )
     out = out.merge(goles_jug, on=["match_id", "equipo"], how="left")
 
-    # Detectar partidos de playoff donde SofaScore sumó la tanda de penales al marcador
     mask_po = out["es_playoff"] & out["gf_jug"].notna()
     hubo_tanda = mask_po & ((out["goles_favor"] - out["gf_jug"]) >= 3)
 
@@ -133,7 +146,6 @@ def _corregir_tandas_penales(df: pd.DataFrame, df_jug: pd.DataFrame) -> pd.DataF
         ).astype(int)
         out.loc[mask_mids, "goles_favor"] = out.loc[mask_mids, "gf_jug"].astype(int)
 
-        # Reconstruir goles_contra y penales_contra cruzando contra el rival del mismo partido
         rival_info = out.loc[mask_mids, ["match_id", "equipo", "goles_favor", "penales_favor"]].rename(
             columns={
                 "equipo": "rival",
@@ -146,7 +158,6 @@ def _corregir_tandas_penales(df: pd.DataFrame, df_jug: pd.DataFrame) -> pd.DataF
         out.loc[mask_mids, "penales_contra"] = out.loc[mask_mids, "pen_contra_90"].astype(int)
         out = out.drop(columns=["gc_90", "pen_contra_90"], errors="ignore")
 
-        # Actualizar también goles_local / goles_visitante si existen en el DataFrame
         if {"goles_local", "goles_visitante", "condicion"}.issubset(out.columns):
             es_loc = mask_mids & (out["condicion"].str.lower() == "local")
             es_vis = mask_mids & (out["condicion"].str.lower() == "visitante")
@@ -185,7 +196,6 @@ def limpiar_equipos(df: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.
     df["diferencia_gol"] = df["goles_favor"] - df["goles_contra"]
     df["valla_invicta"] = (df["goles_contra"] == 0).astype(int)
 
-    # Rellenar con 0 métricas acumulables de equipo que SofaScore omite en el JSON cuando valen 0
     cols_cero_eq = [
         "total_shots", "shots_on_goal", "shots_off_goal", "blocked_scoring_attempt",
         "total_shots_inside_box", "total_shots_outside_box", "big_chance_created",
@@ -197,7 +207,6 @@ def limpiar_equipos(df: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
 
-    # Porcentajes de precisión calculados sobre totales
     pares_pct = [
         ("pct_pases", "accurate_passes", "passes"),
         ("pct_pases_largos", "accurate_long_balls", "accurate_long_balls_total"),
