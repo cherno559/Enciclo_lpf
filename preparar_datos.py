@@ -76,7 +76,7 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     df["torneo_macro"] = np.where(
         df["torneo"].str.startswith("Apertura"), "Apertura 2026", "Clausura 2026"
     )
-    df = _separar_rondas_playoffs(df)
+    df = _asignar_instancias(df)
     df["posicion_desc"] = df["posicion"].map(MAPA_POSICIONES).fillna("Sin pos.")
 
     # Rellenar con 0 métricas acumulables (manteniendo NaN donde no hay tracking/xG)
@@ -167,7 +167,7 @@ def limpiar_equipos(df: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.
     df["torneo_macro"] = np.where(
         df["torneo"].str.startswith("Apertura"), "Apertura 2026", "Clausura 2026"
     )
-    df = _separar_rondas_playoffs(df)
+    df = _asignar_instancias(df)
 
     if df_jug is not None and not df_jug.empty:
         df = _corregir_tandas_penales(df, df_jug)
