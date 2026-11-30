@@ -241,7 +241,11 @@ def _agregar_jugadores(df_jug: pd.DataFrame) -> pd.DataFrame:
 
 def _formatear_etiqueta_partido_jug(r: pd.Series) -> str:
     fecha_str = pd.to_datetime(r["fecha_dt"]).strftime("%d/%m") if pd.notna(r.get("fecha_dt")) else ""
-    inst = f"F{int(r['ronda_num'])}" if not bool(r.get("es_playoff", False)) and pd.notna(r.get("ronda_num")) else str(r.get("fase", ""))
+    inst = (
+        f"F{int(r['ronda_num'])}"
+        if not bool(r.get("es_playoff", False)) and pd.notna(r.get("ronda_num"))
+        else str(r.get("instancia", r.get("fase", "")))
+    )
     pref = f"{inst} · " if inst else ""
     rival = r.get("rival", "Rival")
     mins = int(round(r.get("minutesPlayed", 0)))
@@ -822,7 +826,11 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
                 if multi_torneo_j:
                     t_str = str(r.get("torneo", "")).lower()
                     pref = "AP · " if "apertura" in t_str else ("CL · " if "clausura" in t_str else f"{str(r.get('torneo', ''))[:3].upper()} · ")
-                inst = f"F{int(r['ronda_num'])}" if not bool(r.get("es_playoff", False)) else str(r.get("fase", "PO"))
+                inst = (
+                    f"F{int(r['ronda_num'])}"
+                    if not bool(r.get("es_playoff", False))
+                    else str(r.get("instancia", r.get("fase", "PO")))
+                )
                 return f"{pref}{inst} vs {str(r['rival'])[:12]}"
 
             dj["Etiqueta"] = dj.apply(_etiqueta_nota, axis=1)
@@ -875,7 +883,12 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
 
             # Registro partido a partido + Conector directo a Rendimiento por Partido
             st.markdown('<div class="section-header">Registro Partido a Partido</div>', unsafe_allow_html=True)
-            dj["Instancia"] = dj.apply(lambda r: f"Fecha {int(r['ronda_num'])}" if not bool(r.get("es_playoff", False)) else str(r["fase"]), axis=1)
+            dj["Instancia"] = dj.apply(
+                lambda r: f"Fecha {int(r['ronda_num'])}"
+                if not bool(r.get("es_playoff", False))
+                else str(r.get("instancia", r["fase"])),
+                axis=1,
+            )
             dj["Label_Rendimiento"] = dj.apply(_formatear_etiqueta_partido_jug, axis=1)
 
             dj_rev = dj.iloc[::-1].reset_index(drop=True)
@@ -1104,7 +1117,9 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
     else:
         df_vf = df_jug[df_jug["minutesPlayed"].fillna(0) > 0].copy()
         df_vf["Instancia_Label"] = df_vf.apply(
-            lambda r: f"{r['torneo']} · Fecha {int(r['ronda_num'])}" if not bool(r.get("es_playoff", False)) else f"{r['torneo']} · {r['fase']}",
+            lambda r: f"{r['torneo']} · Fecha {int(r['ronda_num'])}"
+            if not bool(r.get("es_playoff", False))
+            else f"{r['torneo']} · {r.get('instancia', r['fase'])}",
             axis=1,
         )
         orden_inst = (

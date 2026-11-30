@@ -27,15 +27,25 @@ ORDEN_RONDAS_PLAYOFF = [
 ]
 
 
-def _separar_rondas_playoffs(df: pd.DataFrame) -> pd.DataFrame:
-    """Separa los cruces de Playoffs por instancia (Octavos, Cuartos, Semifinales, Final) según fechas."""
-    if df.empty or "instancia" not in df.columns or "es_playoff" not in df.columns or "fecha_dt" not in df.columns:
-        return df
-
+def _asignar_instancias(df: pd.DataFrame) -> pd.DataFrame:
+    """Crea la columna 'instancia' con Fecha N en fase regular y ronda por ventana de fechas en Playoffs."""
     out = df.copy()
-    mask_po = out["es_playoff"] & ~out["instancia"].astype(str).str.contains(
-        "Octavos|Cuartos|Semifinal|Final", case=False, na=False
-    )
+
+    # Base: Fecha N desde ronda_num si existe, sino fase
+    if "ronda_num" in out.columns:
+        ronda_num = pd.to_numeric(out["ronda_num"], errors="coerce")
+        out["instancia"] = np.where(
+            ronda_num.notna(),
+            "Fecha " + ronda_num.fillna(0).astype(int).astype(str),
+            out["fase"].astype(str),
+        )
+    else:
+        out["instancia"] = out["fase"].astype(str)
+
+    if "es_playoff" not in out.columns or "fecha_dt" not in out.columns:
+        return out
+
+    mask_po = out["es_playoff"].fillna(False)
     if not mask_po.any():
         return out
 
@@ -46,8 +56,7 @@ def _separar_rondas_playoffs(df: pd.DataFrame) -> pd.DataFrame:
     )
 
     for _, grp in partidos_po.groupby("torneo", sort=False):
-        # Cada ronda de eliminación directa se juega en una ventana distinta (> 3 días entre fases)
-        bloques = (grp["fecha_dt"].diff().dt.days.fillna(0) > 3).cumsum()
+        bloques = (grp["fecha_dt"].dt.normalize().diff().dt.days.fillna(0) > 3).cumsum()
         for idx_bloque, (_, sub) in enumerate(grp.groupby(bloques, sort=True)):
             etiqueta = (
                 ORDEN_RONDAS_PLAYOFF[idx_bloque]
