@@ -19,6 +19,45 @@ MAPA_POSICIONES = {
     "F": "Delantero",
 }
 
+ORDEN_RONDAS_PLAYOFF = [
+    "Octavos de Final",
+    "Cuartos de Final",
+    "Semifinales",
+    "Final",
+]
+
+
+def _separar_rondas_playoffs(df: pd.DataFrame) -> pd.DataFrame:
+    """Separa los cruces de Playoffs por instancia (Octavos, Cuartos, Semifinales, Final) según fechas."""
+    if df.empty or "instancia" not in df.columns or "es_playoff" not in df.columns or "fecha_dt" not in df.columns:
+        return df
+
+    out = df.copy()
+    mask_po = out["es_playoff"] & ~out["instancia"].astype(str).str.contains(
+        "Octavos|Cuartos|Semifinal|Final", case=False, na=False
+    )
+    if not mask_po.any():
+        return out
+
+    partidos_po = (
+        out.loc[mask_po, ["match_id", "torneo", "fecha_dt"]]
+        .drop_duplicates("match_id")
+        .sort_values(["torneo", "fecha_dt", "match_id"])
+    )
+
+    for _, grp in partidos_po.groupby("torneo", sort=False):
+        # Cada ronda de eliminación directa se juega en una ventana distinta (> 3 días entre fases)
+        bloques = (grp["fecha_dt"].diff().dt.days.fillna(0) > 3).cumsum()
+        for idx_bloque, (_, sub) in enumerate(grp.groupby(bloques, sort=True)):
+            etiqueta = (
+                ORDEN_RONDAS_PLAYOFF[idx_bloque]
+                if idx_bloque < len(ORDEN_RONDAS_PLAYOFF)
+                else f"Ronda {idx_bloque + 1}"
+            )
+            out.loc[out["match_id"].isin(sub["match_id"]), "instancia"] = etiqueta
+
+    return out
+
 
 def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     df = df.drop_duplicates(subset=["match_id", "jugador_id"], keep="last").copy()
@@ -28,6 +67,7 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     df["torneo_macro"] = np.where(
         df["torneo"].str.startswith("Apertura"), "Apertura 2026", "Clausura 2026"
     )
+    df = _separar_rondas_playoffs(df)
     df["posicion_desc"] = df["posicion"].map(MAPA_POSICIONES).fillna("Sin pos.")
 
     # Rellenar con 0 métricas acumulables (manteniendo NaN donde no hay tracking/xG)
@@ -118,6 +158,7 @@ def limpiar_equipos(df: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.
     df["torneo_macro"] = np.where(
         df["torneo"].str.startswith("Apertura"), "Apertura 2026", "Clausura 2026"
     )
+    df = _separar_rondas_playoffs(df)
 
     if df_jug is not None and not df_jug.empty:
         df = _corregir_tandas_penales(df, df_jug)
@@ -168,8 +209,10 @@ def limpiar_equipos(df: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.
 def limpiar_tiros(df: pd.DataFrame, df_eq: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["fecha_dt"] = pd.to_datetime(df["fecha"])
-    mapa_torneo = df_eq.drop_duplicates("match_id").set_index("match_id")["torneo"]
-    df["torneo"] = df["match_id"].map(mapa_torneo)
+    unicos_eq = df_eq.drop_duplicates("match_id").set_index("match_id")
+    df["torneo"] = df["match_id"].map(unicos_eq["torneo"])
+    if "instancia" in unicos_eq.columns:
+        df["instancia"] = df["match_id"].map(unicos_eq["instancia"])
     df["es_gol"] = (df["resultado"] == "goal").astype(int)
     return df.reset_index(drop=True)
 
