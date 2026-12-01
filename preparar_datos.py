@@ -19,6 +19,13 @@ MAPA_POSICIONES = {
     "F": "Delantero",
 }
 
+# Overrides manuales para jugadores que SofaScore etiqueta mal sistemáticamente.
+# Clave: nombre exacto en la base (str) o jugador_id (int) -> Valor: "Arquero" | "Defensor" | "Mediocampista" | "Delantero"
+CORRECCIONES_POSICION: dict[str | int, str] = {
+    "Lucas Beltrán": "Delantero",
+    "Ángel Correa": "Delantero",
+}
+
 ORDEN_RONDAS_PLAYOFF = [
     "Octavos de Final",
     "Cuartos de Final",
@@ -85,6 +92,47 @@ def _asignar_instancias(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _unificar_posiciones(df: pd.DataFrame) -> pd.DataFrame:
+    """Asigna a cada jugador_id una posición única y consistente en toda la temporada
+    según dónde acumuló más minutos, respetando overrides manuales.
+    """
+    out = df.copy()
+    pos_fila = out["posicion"].map(MAPA_POSICIONES).fillna("Sin pos.")
+    out["posicion_partido"] = pos_fila
+
+    # Prioridad de desempate si hay exactamente los mismos minutos en dos posiciones
+    prio_pos = {"Arquero": 4, "Delantero": 3, "Defensor": 2, "Mediocampista": 1, "Sin pos.": 0}
+
+    validos = out[out["posicion_partido"] != "Sin pos."].copy()
+    if not validos.empty:
+        validos["_mins_peso"] = np.where(validos["minutesPlayed"] > 0, validos["minutesPlayed"], 0.1)
+        agg_pos = (
+            validos.groupby(["jugador_id", "posicion_partido"], as_index=False)["_mins_peso"]
+            .sum()
+        )
+        agg_pos["_prio"] = agg_pos["posicion_partido"].map(prio_pos).fillna(0)
+        agg_pos = agg_pos.sort_values(
+            ["jugador_id", "_mins_peso", "_prio"], ascending=[True, False, False]
+        )
+        mapa_principal = (
+            agg_pos.drop_duplicates("jugador_id")
+            .set_index("jugador_id")["posicion_partido"]
+            .to_dict()
+        )
+        out["posicion_desc"] = out["jugador_id"].map(mapa_principal).fillna(pos_fila)
+    else:
+        out["posicion_desc"] = pos_fila
+
+    if CORRECCIONES_POSICION:
+        for clave, pos_corr in CORRECCIONES_POSICION.items():
+            if isinstance(clave, (int, np.integer)):
+                out.loc[out["jugador_id"] == clave, "posicion_desc"] = pos_corr
+            else:
+                out.loc[out["jugador"].astype(str).str.strip() == str(clave).strip(), "posicion_desc"] = pos_corr
+
+    return out
+
+
 def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     df = df.drop_duplicates(subset=["match_id", "jugador_id"], keep="last").copy()
     df["fecha_dt"] = pd.to_datetime(df["fecha"])
@@ -94,7 +142,6 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
         df["torneo"].str.startswith("Apertura"), "Apertura 2026", "Clausura 2026"
     )
     df = _asignar_instancias(df)
-    df["posicion_desc"] = df["posicion"].map(MAPA_POSICIONES).fillna("Sin pos.")
 
     cols_cero = [
         "minutesPlayed", "goals", "goalAssist", "totalShots", "onTargetScoringAttempt",
@@ -109,6 +156,8 @@ def limpiar_jugadores(df: pd.DataFrame) -> pd.DataFrame:
     for c in cols_cero:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+
+    df = _unificar_posiciones(df)
 
     df = df.sort_values(["jugador_id", "fecha_dt", "match_id"]).reset_index(drop=True)
     cambio_club = df.groupby("jugador_id")["equipo"].transform(lambda s: s != s.shift(1))

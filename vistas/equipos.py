@@ -28,12 +28,22 @@ TRADUCCION_SITUACION = {
     "assisted": "Jugada elaborada",
     "open-play": "Jugada abierta",
     "regular": "Jugada abierta",
-    "set-piece": "Pelota parada",
+    "set-piece": "Pelota parada (otra)",
     "corner": "Córner",
     "free-kick": "Tiro libre",
     "penalty": "Penal",
     "fast-break": "Contraataque",
     "throw-in-set-piece": "Saque lateral",
+}
+
+SITUACIONES_ABP = {"corner", "free-kick", "set-piece", "throw-in-set-piece", "penalty"}
+SITUACIONES_ABP_SIN_PENAL = {"corner", "free-kick", "set-piece", "throw-in-set-piece"}
+
+TRADUCCION_CUERPO = {
+    "right-foot": "Pie derecho",
+    "left-foot": "Pie izquierdo",
+    "head": "Cabeza",
+    "other": "Otro",
 }
 
 POS_ABR = {
@@ -93,6 +103,558 @@ def _preparar_equipos(df_eq: pd.DataFrame) -> pd.DataFrame:
         columns={"equipo": "rival", **{c: f"{c}_contra" for c in disp}}
     )
     return df_eq.merge(rival, on=["match_id", "rival"], how="left")
+
+
+def _enriquecer_tiros_con_rival(df_tiros: pd.DataFrame, df_eq: pd.DataFrame, df_jug: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Asigna rival y jugador_id a cada tiro, excluye tandas de penales (shootout) y filtra al período activo."""
+    if df_tiros is None or df_tiros.empty or df_eq.empty:
+        return pd.DataFrame()
+    t = df_tiros.copy()
+    if "match_id" in t.columns and "match_id" in df_eq.columns:
+        t = t[t["match_id"].isin(df_eq["match_id"].unique())].copy()
+    if t.empty:
+        return pd.DataFrame()
+
+    t["_sit_low"] = t["situacion"].astype(str).str.lower().str.strip() if "situacion" in t.columns else ""
+    t = t[t["_sit_low"] != "shootout"].copy()
+    if t.empty:
+        return pd.DataFrame()
+
+    if "rival" not in t.columns and {"match_id", "equipo", "rival"}.issubset(df_eq.columns):
+        mapa_riv = df_eq[["match_id", "equipo", "rival"]].drop_duplicates(["match_id", "equipo"])
+        t = t.merge(mapa_riv, on=["match_id", "equipo"], how="left")
+
+    # Mapear jugador_id desde df_jug para unificar jugadores que cambiaron de club sin mezclar homónimos
+    if df_jug is not None and not df_jug.empty and {"match_id", "equipo", "jugador", "jugador_id"}.issubset(df_jug.columns):
+        mapa_jid = df_jug[["match_id", "equipo", "jugador", "jugador_id"]].drop_duplicates(["match_id", "equipo", "jugador"])
+        t = t.merge(mapa_jid, on=["match_id", "equipo", "jugador"], how="left")
+        t["_pid"] = t["jugador_id"].fillna(t["jugador"]).astype(str)
+    else:
+        t["_pid"] = t["jugador"].astype(str) if "jugador" in t.columns else ""
+
+    t["_xg"] = pd.to_numeric(t["xg"], errors="coerce").fillna(0.0) if "xg" in t.columns else 0.0
+    t["_xgot"] = pd.to_numeric(t["xgot"], errors="coerce").fillna(0.0) if "xgot" in t.columns else 0.0
+    t["_gol"] = (
+        (pd.to_numeric(t["es_gol"], errors="coerce").fillna(0).astype(int) == 1)
+        if "es_gol" in t.columns
+        else (t["resultado"].astype(str).str.lower() == "goal" if "resultado" in t.columns else False)
+    )
+    return t
+
+
+def _formatear_clubs_serie(s: pd.Series) -> str:
+    """Devuelve 'Club A' si jugó en uno solo, o 'Club A / Club B' en orden de aparición si cambió de equipo."""
+    unicos = list(dict.fromkeys([str(x) for x in s if pd.notna(x) and str(x).strip() != ""]))
+    return " / ".join(unicos) if unicos else "-"
+
+
+def _calcular_lanzadores_abp(t_abp: pd.DataFrame, df_jug: pd.DataFrame, club_foco: str = "Toda la Liga") -> pd.DataFrame:
+    """Identifica asistidores de goles de pelota parada y lanzadores/centradores.
+    - Si club_foco == 'Toda la Liga': consolida toda la temporada del jugador (uniendo sus clubes).
+    - Si club_foco es un club puntual: filtra solo lo producido con esa camiseta.
+    """
+    if t_abp.empty or df_jug.empty:
+        return pd.DataFrame()
+
+    mids_activos = t_abp["match_id"].unique()
+    j_sub = df_jug[df_jug["match_id"].isin(mids_activos)].copy()
+    if j_sub.empty:
+        return pd.DataFrame()
+
+    if "fecha_dt" in j_sub.columns:
+        j_sub = j_sub.sort_values(["fecha_dt", "match_id"])
+
+    for c in ["goalAssist", "keyPass", "accurateCross", "totalCross", "minutesPlayed"]:
+        j_sub[c] = pd.to_numeric(j_sub[c], errors="coerce").fillna(0) if c in j_sub.columns else 0
+
+    j_sub["_pid"] = j_sub["jugador_id"].astype(str) if "jugador_id" in j_sub.columns else j_sub["jugador"].astype(str)
+
+    # 1. Asignar cada gol de pelota parada al asistidor del mismo equipo en ese partido
+    goles_abp = t_abp[t_abp["_gol"]].copy()
+    asist_abp_map: dict[tuple[str, str], int] = {}
+
+    if not goles_abp.empty and "goalAssist" in j_sub.columns:
+        asist_partido = j_sub[j_sub["goalAssist"] > 0].copy()
+        for (mid, eq), grp_g in goles_abp.groupby(["match_id", "equipo"]):
+            cand = asist_partido[(asist_partido["match_id"] == mid) & (asist_partido["equipo"] == eq)].copy()
+            if cand.empty:
+                continue
+            pool = []
+            for _, r_c in cand.iterrows():
+                for _ in range(int(round(r_c["goalAssist"]))):
+                    pool.append((str(r_c["_pid"]), str(r_c["jugador"]), float(r_c["accurateCross"]), float(r_c["keyPass"])))
+            pool.sort(key=lambda x: (x[2], x[3]), reverse=True)
+
+            usados_idx = set()
+            for _, r_g in grp_g.iterrows():
+                autor_pid = str(r_g.get("_pid", ""))
+                autor_nom = str(r_g.get("jugador", ""))
+                elegido_pid = None
+                for idx_p, (pid_a, nom_a, _, _) in enumerate(pool):
+                    if idx_p in usados_idx:
+                        continue
+                    if pid_a != autor_pid and nom_a != autor_nom:
+                        elegido_pid = pid_a
+                        usados_idx.add(idx_p)
+                        break
+                if elegido_pid:
+                    asist_abp_map[(elegido_pid, str(eq))] = asist_abp_map.get((elegido_pid, str(eq)), 0) + 1
+
+    # 2. Métricas de envío/pegada en partidos jugados
+    j_jugados = j_sub[j_sub["minutesPlayed"] > 0].copy()
+    if club_foco != "Toda la Liga":
+        j_jugados = j_jugados[j_jugados["equipo"] == club_foco].copy()
+
+    if j_jugados.empty:
+        return pd.DataFrame()
+
+    # Asignar asistencias ABP una vez por combinación (pid, equipo)
+    j_jugados["_asist_abp_fila"] = 0
+    vistos_pe = set()
+    for idx_r, r in j_jugados.iterrows():
+        clave = (str(r["_pid"]), str(r["equipo"]))
+        if clave not in vistos_pe:
+            vistos_pe.add(clave)
+            j_jugados.loc[idx_r, "_asist_abp_fila"] = asist_abp_map.get(clave, 0)
+
+    agg_peg = (
+        j_jugados.groupby("_pid", as_index=False)
+        .agg(
+            Jugador=("jugador", "last"),
+            Club=("equipo", _formatear_clubs_serie),
+            Club_Escudo=("equipo", "last"),
+            PJ=("match_id", "count"),
+            Asist_ABP=("_asist_abp_fila", "sum"),
+            Asist_Tot=("goalAssist", "sum"),
+            Pases_Clave=("keyPass", "sum"),
+            Centros_OK=("accurateCross", "sum"),
+            Centros_Tot=("totalCross", "sum"),
+        )
+    )
+    agg_peg["Pct_Centros"] = np.where(
+        agg_peg["Centros_Tot"] > 0, agg_peg["Centros_OK"] / agg_peg["Centros_Tot"] * 100.0, 0.0
+    )
+
+    agg_peg = agg_peg[(agg_peg["Asist_ABP"] > 0) | (agg_peg["Centros_OK"] >= 5)].copy()
+    for c_i in ["PJ", "Asist_ABP", "Asist_Tot", "Pases_Clave", "Centros_OK", "Centros_Tot"]:
+        agg_peg[c_i] = agg_peg[c_i].round(0).astype(int)
+
+    return agg_peg.sort_values(
+        ["Asist_ABP", "Centros_OK", "Pases_Clave"], ascending=[False, False, False]
+    ).reset_index(drop=True)
+
+
+def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución de Remates en el Arco"):
+    """Visualiza sobre un arco esquemático hacia dónde van los remates y goles (separando goles adentro y fallos afuera)."""
+    if df_t.empty or "zona_arco" not in df_t.columns:
+        return
+
+    coords_adentro = {
+        "top-left": (-2.45, 1.98, "Ángulo Izq."),
+        "high-left": (-2.45, 1.98, "Ángulo Izq."),
+        "top-centre": (0.0, 1.98, "Arriba Centro"),
+        "high-centre": (0.0, 1.98, "Arriba Centro"),
+        "high": (0.0, 1.98, "Arriba Centro"),
+        "top-right": (2.45, 1.98, "Ángulo Der."),
+        "high-right": (2.45, 1.98, "Ángulo Der."),
+        "low-left": (-2.45, 0.58, "Abajo Izq."),
+        "bottom-left": (-2.45, 0.58, "Abajo Izq."),
+        "left": (-2.95, 1.25, "Junto al Palo Izq."),
+        "low-centre": (0.0, 0.58, "Abajo Centro"),
+        "bottom-centre": (0.0, 0.58, "Abajo Centro"),
+        "low-right": (2.45, 0.58, "Abajo Der."),
+        "bottom-right": (2.45, 0.58, "Abajo Der."),
+        "right": (2.95, 1.25, "Junto al Palo Der."),
+    }
+
+    coords_afuera = {
+        "post-left": (-3.66, 1.22, "Palo Izq."),
+        "post-right": (3.66, 1.22, "Palo Der."),
+        "bar": (0.0, 2.44, "Travesaño"),
+        "close-left": (-4.35, 1.25, "Cerca Palo Izq."),
+        "close-right": (4.35, 1.25, "Cerca Palo Der."),
+        "close-high": (0.0, 2.82, "Cerca por Arriba"),
+        "high": (0.0, 3.22, "Por Arriba"),
+        "high-centre": (0.0, 3.22, "Por Arriba"),
+        "high-left": (-3.25, 3.12, "Afuera Arriba Izq."),
+        "high-right": (3.25, 3.12, "Afuera Arriba Der."),
+        "left": (-4.85, 0.72, "Desviado Izq."),
+        "wide-left": (-4.85, 0.72, "Desviado Izq."),
+        "right": (4.85, 0.72, "Desviado Der."),
+        "wide-right": (4.85, 0.72, "Desviado Der."),
+    }
+
+    z_series = df_t["zona_arco"].astype(str).str.lower().str.strip()
+    registros = []
+    for idx, z_val in z_series.items():
+        if z_val == "blocked":
+            continue
+        es_g = bool(df_t.loc[idx, "_gol"])
+        if es_g:
+            mapa = coords_adentro
+        else:
+            mapa = coords_afuera if z_val in coords_afuera else coords_adentro
+
+        if z_val in mapa:
+            cx, cy, etq = mapa[z_val]
+            registros.append({
+                "Zona": etq,
+                "cx": cx,
+                "cy": cy,
+                "xg": float(df_t.loc[idx, "_xg"]),
+                "gol": int(es_g),
+            })
+
+    if not registros:
+        return
+
+    df_z = pd.DataFrame(registros)
+    grp = df_z.groupby(["Zona", "cx", "cy"], as_index=False).agg(
+        Remates=("xg", "count"),
+        Goles=("gol", "sum"),
+        xG=("xg", "sum"),
+    )
+    tot_rem = max(1, len(df_t))
+    grp["Pct"] = grp["Remates"] / tot_rem * 100.0
+
+    fig = go.Figure()
+
+    fig.add_shape(type="rect", x0=-3.66, y0=0, x1=3.66, y1=2.44, fillcolor="rgba(255,255,255,0.03)", line=dict(width=0))
+    for gx in np.linspace(-3.0, 3.0, 7):
+        fig.add_shape(type="line", x0=gx, y0=0, x1=gx, y1=2.44, line=dict(color="rgba(255,255,255,0.05)", width=1))
+    for gy in [0.6, 1.2, 1.8]:
+        fig.add_shape(type="line", x0=-3.66, y0=gy, x1=3.66, y1=gy, line=dict(color="rgba(255,255,255,0.05)", width=1))
+
+    fig.add_shape(type="line", x0=-5.5, y0=0, x1=5.5, y1=0, line=dict(color="#4a4a52", width=2))
+    fig.add_shape(type="line", x0=-3.66, y0=0, x1=-3.66, y1=2.44, line=dict(color="#ffffff", width=4))
+    fig.add_shape(type="line", x0=3.66, y0=0, x1=3.66, y1=2.44, line=dict(color="#ffffff", width=4))
+    fig.add_shape(type="line", x0=-3.72, y0=2.44, x1=3.72, y1=2.44, line=dict(color="#ffffff", width=4))
+
+    max_rem = max(1, int(grp["Remates"].max()))
+    sizes = 18 + (grp["Remates"] / max_rem) * 34
+
+    fig.add_trace(go.Scatter(
+        x=grp["cx"],
+        y=grp["cy"],
+        mode="markers+text",
+        text=grp["Remates"].astype(str),
+        textposition="middle center",
+        textfont=dict(color="#ffffff", size=11, family="Oswald, sans-serif"),
+        marker=dict(
+            size=sizes,
+            color=grp["Goles"],
+            colorscale=[[0, "#27272f"], [0.35, "#991b1b"], [1, RED]],
+            line=dict(color="#ffffff", width=1.5),
+            showscale=False,
+        ),
+        customdata=np.stack([grp["Zona"], grp["Remates"], grp["Pct"], grp["Goles"], grp["xG"]], axis=-1),
+        hovertemplate=(
+            "<b>%{customdata[0]}</b><br>"
+            "Remates: %{customdata[1]} (%{customdata[2]:.1f}%)<br>"
+            "Goles: %{customdata[3]} · xG: %{customdata[4]:.2f}<extra></extra>"
+        ),
+    ))
+
+    n_bloq = int((z_series == "blocked").sum())
+    sub_bloq = f" (además {n_bloq} bloqueados antes del arco)" if n_bloq > 0 else ""
+
+    fig.update_layout(
+        **PLOT_LAYOUT,
+        title=dict(text=f"{titulo}{sub_bloq}", font=dict(size=13, color="#ececf0"), x=0.01),
+        height=320,
+        xaxis=dict(range=[-5.6, 5.6], visible=False, fixedrange=True),
+        yaxis=dict(range=[-0.25, 3.75], visible=False, fixedrange=True),
+        showlegend=False,
+    )
+    st.plotly_chart(fig, width="stretch")
+
+
+def _render_pelota_parada_liga(df: pd.DataFrame, df_tiros: pd.DataFrame, df_jug: pd.DataFrame):
+    tiros_ref = df_tiros if (df_tiros is not None and not df_tiros.empty) else _cargar_tiros_fallback()
+    t_enr = _enriquecer_tiros_con_rival(tiros_ref, df, df_jug=df_jug)
+
+    if t_enr.empty or "situacion" not in t_enr.columns:
+        st.info("No hay datos de pelota parada disponibles para el período seleccionado.")
+        return
+
+    c_opt1, c_opt2 = st.columns([1.6, 2.4])
+    with c_opt1:
+        incluir_penales = st.checkbox(
+            "Incluir penales en Pelota Parada",
+            value=False,
+            key="abp_incluir_penales",
+            help="Desactivalo para medir únicamente laboratorio y juego aéreo (córners, tiros libres y laterales al área).",
+        )
+    with c_opt2:
+        club_foco = st.selectbox(
+            "Analizar especialistas y arco de un club (o toda la Liga)",
+            ["Toda la Liga"] + sorted(df["equipo"].dropna().unique().tolist()),
+            key="abp_club_foco",
+        )
+
+    set_abp = SITUACIONES_ABP if incluir_penales else SITUACIONES_ABP_SIN_PENAL
+    t_enr["es_abp"] = t_enr["_sit_low"].isin(set_abp)
+
+    # ── KPIs Globales de Pelota Parada en el Torneo ──
+    t_abp = t_enr[t_enr["es_abp"]].copy()
+    if "fecha_dt" in t_abp.columns:
+        t_abp = t_abp.sort_values(["fecha_dt", "match_id"])
+
+    tot_goles_torneo = int(t_enr["_gol"].sum())
+    goles_abp_torneo = int(t_abp["_gol"].sum())
+    pct_goles_abp = (goles_abp_torneo / tot_goles_torneo * 100.0) if tot_goles_torneo > 0 else 0.0
+    xg_abp_torneo = float(t_abp["_xg"].sum())
+    tot_xg_torneo = float(t_enr["_xg"].sum())
+    pct_xg_abp = (xg_abp_torneo / tot_xg_torneo * 100.0) if tot_xg_torneo > 0 else 0.0
+
+    via_top = "-"
+    if not t_abp.empty:
+        t_abp["Via"] = t_abp["_sit_low"].map(TRADUCCION_SITUACION).fillna("Pelota parada")
+        g_via = t_abp.groupby("Via", as_index=False).agg(Goles=("_gol", "sum"), Remates=("_xg", "count")).sort_values(["Goles", "Remates"], ascending=False)
+        if not g_via.empty:
+            via_top = f"{g_via.iloc[0]['Via']} ({int(g_via.iloc[0]['Goles'])} goles)"
+
+    st.markdown(f"""
+    <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Goles de Pelota Parada</div><div class="kpi-value" style="color:{RED}">{goles_abp_torneo}</div><div class="kpi-sub">{pct_goles_abp:.1f}% de los {tot_goles_torneo} goles del torneo</div></div>
+        <div class="kpi-card"><div class="kpi-label">xG Generado en ABP</div><div class="kpi-value">{xg_abp_torneo:.1f}</div><div class="kpi-sub">{pct_xg_abp:.1f}% del xG total generado</div></div>
+        <div class="kpi-card"><div class="kpi-label">Remates de Pelota Parada</div><div class="kpi-value">{len(t_abp):,}</div><div class="kpi-sub">Conversión: {(goles_abp_torneo / max(1, len(t_abp)) * 100):.1f}% de efectividad</div></div>
+        <div class="kpi-card"><div class="kpi-label">Vía Más Letal</div><div class="kpi-value" style="font-size:1.55rem; color:#cfb45e">{via_top}</div><div class="kpi-sub">Córners, tiros libres y laterales</div></div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Ranking de los 30 Clubes: Balance ABP a Favor vs ABP en Contra ──
+    st.markdown('<div class="section-header">🏆 Balance de Pelota Parada por Club (A Favor vs En Contra)</div>', unsafe_allow_html=True)
+
+    pj_club = df.groupby("equipo", as_index=False)["match_id"].count().rename(columns={"equipo": "Equipo", "match_id": "PJ"})
+
+    tot_eq = t_enr.groupby("equipo", as_index=False).agg(
+        Goles_Tot=("_gol", "sum"),
+        xG_Tot=("_xg", "sum"),
+    ).rename(columns={"equipo": "Equipo"})
+
+    fav_eq = t_abp.groupby("equipo", as_index=False).agg(
+        Rem_Fav=("_xg", "count"),
+        Goles_Fav=("_gol", "sum"),
+        xG_Fav=("_xg", "sum"),
+    ).rename(columns={"equipo": "Equipo"})
+
+    con_eq = t_abp.dropna(subset=["rival"]).groupby("rival", as_index=False).agg(
+        Rem_Con=("_xg", "count"),
+        Goles_Con=("_gol", "sum"),
+        xG_Con=("_xg", "sum"),
+    ).rename(columns={"rival": "Equipo"})
+
+    bal = (
+        pj_club.merge(tot_eq, on="Equipo", how="left")
+        .merge(fav_eq, on="Equipo", how="left")
+        .merge(con_eq, on="Equipo", how="left")
+        .fillna(0)
+    )
+    bal["Dif_Goles_ABP"] = (bal["Goles_Fav"] - bal["Goles_Con"]).astype(int)
+    bal["Dif_xG_ABP"] = bal["xG_Fav"] - bal["xG_Con"]
+    bal["Pct_xG_ABP"] = np.where(bal["xG_Tot"] > 0, bal["xG_Fav"] / bal["xG_Tot"] * 100.0, 0.0)
+    bal["xG_Fav_pj"] = np.where(bal["PJ"] > 0, bal["xG_Fav"] / bal["PJ"], 0.0)
+    bal["xG_Con_pj"] = np.where(bal["PJ"] > 0, bal["xG_Con"] / bal["PJ"], 0.0)
+
+    bal = bal.sort_values(["Dif_Goles_ABP", "Dif_xG_ABP", "Goles_Fav"], ascending=[False, False, False]).reset_index(drop=True)
+    bal.insert(0, "#", bal.index + 1)
+
+    for col_i in ["PJ", "Rem_Fav", "Goles_Fav", "Rem_Con", "Goles_Con", "Dif_Goles_ABP"]:
+        bal[col_i] = bal[col_i].astype(int)
+
+    tabla_abp = bal[[
+        "#", "Equipo", "PJ",
+        "Goles_Fav", "xG_Fav", "xG_Fav_pj", "Rem_Fav", "Pct_xG_ABP",
+        "Goles_Con", "xG_Con", "xG_Con_pj",
+        "Dif_Goles_ABP", "Dif_xG_ABP",
+    ]].rename(columns={
+        "Goles_Fav": "GF ABP",
+        "xG_Fav": "xG Fav",
+        "xG_Fav_pj": "xG Fav/pj",
+        "Rem_Fav": "Rem. Fav",
+        "Pct_xG_ABP": "% xG en ABP",
+        "Goles_Con": "GC ABP",
+        "xG_Con": "xG Con",
+        "xG_Con_pj": "xG Con/pj",
+        "Dif_Goles_ABP": "Dif. Gol ABP",
+        "Dif_xG_ABP": "Dif. xG ABP",
+    })
+    tabla_abp = agregar_columna_escudo(tabla_abp, col_equipo="Equipo")
+
+    st.dataframe(
+        tabla_abp.style.format({
+            "xG Fav": "{:.2f}",
+            "xG Fav/pj": "{:.2f}",
+            "% xG en ABP": "{:.1f}%",
+            "xG Con": "{:.2f}",
+            "xG Con/pj": "{:.2f}",
+            "Dif. Gol ABP": "{:+d}",
+            "Dif. xG ABP": "{:+.2f}",
+        })
+        .set_properties(subset=["#"], **{"color": RED, "font-weight": "bold"})
+        .set_properties(subset=["Equipo"], **{"font-weight": "bold"})
+        .set_properties(subset=["Dif. Gol ABP", "Dif. xG ABP"], **{"color": "#10b981", "font-weight": "bold"}),
+        column_config={"Escudo": config_columna_escudo("")},
+        hide_index=True,
+        width="stretch",
+        height=min(620, (len(tabla_abp) * 35) + 42),
+    )
+
+    # ── Mapa de Peligro ABP: xG a Favor vs xG en Contra en Pelota Parada ──
+    st.markdown('<div class="section-header">📡 Mapa de Pelota Parada (xG Generado vs xG Sufrido por Partido)</div>', unsafe_allow_html=True)
+    fig_abp = go.Figure(go.Scatter(
+        x=bal["xG_Fav_pj"],
+        y=bal["xG_Con_pj"],
+        mode="markers+text",
+        text=bal["Equipo"],
+        textposition="top center",
+        marker=dict(size=12, color=RED, line=dict(width=1.5, color="#0a0a0c")),
+        textfont=dict(size=10.5, color="#d4d4da"),
+        customdata=np.stack([bal["Goles_Fav"], bal["Goles_Con"], bal["Dif_xG_ABP"]], axis=-1),
+        hovertemplate=(
+            "<b>%{text}</b><br>"
+            "xG ABP a favor/pj: %{x:.2f}<br>"
+            "xG ABP en contra/pj: %{y:.2f}<br>"
+            "Goles ABP: %{customdata[0]} a favor · %{customdata[1]} en contra<extra></extra>"
+        ),
+    ))
+    fig_abp.add_vline(x=bal["xG_Fav_pj"].mean(), line=dict(color=GRAY, dash="dash", width=1))
+    fig_abp.add_hline(y=bal["xG_Con_pj"].mean(), line=dict(color=GRAY, dash="dash", width=1))
+    fig_abp.update_layout(
+        **PLOT_LAYOUT,
+        height=440,
+        xaxis_title="xG de Pelota Parada a Favor / PJ (más a la derecha = más peligroso)",
+        yaxis_title="xG de Pelota Parada en Contra / PJ (más arriba = defiende mejor)",
+    )
+    _estilizar_ejes(fig_abp, grid_x=True, grid_y=True)
+    fig_abp.update_yaxes(autorange="reversed")
+    st.plotly_chart(fig_abp, width="stretch")
+
+    # ── Desglose exclusivo de Pelota Parada + Rematadores + Ejecutantes/Asistidores + Arco ──
+    titulo_foco = "la Liga" if club_foco == "Toda la Liga" else club_foco
+    st.markdown(f'<div class="section-header">🎯 Especialistas, Ejecutantes y Zonas del Arco ({titulo_foco})</div>', unsafe_allow_html=True)
+
+    t_foco_abp = t_abp if club_foco == "Toda la Liga" else t_abp[t_abp["equipo"] == club_foco].copy()
+
+    c_top1, c_top2 = st.columns([1.05, 1.2])
+    with c_top1:
+        st.caption(f"DESGLOSE POR VÍA DE PELOTA PARADA · {titulo_foco.upper()}")
+        if not t_foco_abp.empty:
+            t_foco_abp["Vía ABP"] = (
+                t_foco_abp["_sit_low"].map(TRADUCCION_SITUACION)
+                .fillna("Pelota parada")
+            )
+            df_via = (
+                t_foco_abp.groupby("Vía ABP", as_index=False)
+                .agg(
+                    Remates=("_xg", "count"),
+                    Goles=("_gol", "sum"),
+                    xG=("_xg", "sum"),
+                    xGOT=("_xgot", "sum"),
+                )
+                .sort_values("xG", ascending=False)
+            )
+            tot_xg_abp_f = max(0.001, float(df_via["xG"].sum()))
+            df_via["% del xG ABP"] = df_via["xG"] / tot_xg_abp_f * 100.0
+            df_via["Goles"] = df_via["Goles"].astype(int)
+            st.dataframe(
+                df_via.style.format({"xG": "{:.2f}", "xGOT": "{:.2f}", "% del xG ABP": "{:.1f}%"})
+                .set_properties(subset=["Vía ABP"], **{"font-weight": "bold"})
+                .set_properties(subset=["Goles"], **{"color": RED, "font-weight": "bold"}),
+                hide_index=True,
+                width="stretch",
+            )
+
+        if not t_foco_abp.empty and "parte_cuerpo" in t_foco_abp.columns:
+            st.caption(f"CÓMO DEFINEN EN PELOTA PARADA · {titulo_foco.upper()}")
+            t_foco_abp["Perfil"] = (
+                t_foco_abp["parte_cuerpo"].astype(str).str.lower()
+                .map(TRADUCCION_CUERPO)
+                .fillna("Otro")
+            )
+            df_perf_abp = (
+                t_foco_abp.groupby("Perfil", as_index=False)
+                .agg(Remates=("_xg", "count"), Goles=("_gol", "sum"), xG=("_xg", "sum"))
+                .sort_values("Remates", ascending=False)
+            )
+            df_perf_abp["Goles"] = df_perf_abp["Goles"].astype(int)
+            st.dataframe(
+                df_perf_abp.style.format({"xG": "{:.2f}"}),
+                hide_index=True,
+                width="stretch",
+            )
+
+    with c_top2:
+        st.caption(f"DESTINO EN EL ARCO · PELOTA PARADA ({titulo_foco.upper()})")
+        _render_grafico_arco_zonas(
+            t_foco_abp,
+            titulo=f"Remates de ABP · {titulo_foco}",
+        )
+
+    # Fila 2: Rematadores / Cabeceadores vs Ejecutantes / Asistidores
+    c_esp1, c_esp2 = st.columns(2)
+
+    with c_esp1:
+        st.caption(f"⚽ REMATADORES Y CABECEADORES EN ABP · {titulo_foco.upper()}")
+        if not t_foco_abp.empty and "jugador" in t_foco_abp.columns:
+            esp = (
+                t_foco_abp.groupby("_pid", as_index=False)
+                .agg(
+                    Jugador=("jugador", "last"),
+                    Club=("equipo", _formatear_clubs_serie),
+                    Club_Escudo=("equipo", "last"),
+                    Remates=("_xg", "count"),
+                    Goles=("_gol", "sum"),
+                    xG=("_xg", "sum"),
+                    Cabeza=("parte_cuerpo", lambda s: int((s.astype(str).str.lower() == "head").sum())),
+                )
+                .sort_values(["Goles", "xG", "Remates"], ascending=[False, False, False])
+                .head(10)
+            )
+            esp["Goles"] = esp["Goles"].astype(int)
+            esp_con_esc = agregar_columna_escudo(esp, col_equipo="Club_Escudo")
+            cols_esp = ["Jugador", "Club", "Remates", "Goles", "xG", "Cabeza"]
+            if "Escudo" in esp_con_esc.columns:
+                cols_esp.insert(1, "Escudo")
+            esp_show = esp_con_esc[cols_esp].copy()
+
+            st.dataframe(
+                esp_show.style.format({"xG": "{:.2f}"})
+                .set_properties(subset=["Jugador"], **{"font-weight": "bold"})
+                .set_properties(subset=["Goles"], **{"color": RED, "font-weight": "bold"}),
+                column_config={"Escudo": config_columna_escudo("")},
+                hide_index=True,
+                width="stretch",
+            )
+
+    with c_esp2:
+        st.caption(f"🎯 LANZADORES Y ASISTIDORES EN ABP · {titulo_foco.upper()}")
+        df_lanz = _calcular_lanzadores_abp(t_abp, df_jug, club_foco=club_foco)
+        if not df_lanz.empty:
+            df_lanz_top = df_lanz.head(10).copy()
+            df_lanz_con_esc = agregar_columna_escudo(df_lanz_top, col_equipo="Club_Escudo")
+            df_lanz_ren = df_lanz_con_esc.rename(columns={
+                "Asist_ABP": "Asist. ABP",
+                "Centros_OK": "Centros OK",
+                "Pct_Centros": "% Centros",
+                "Pases_Clave": "P. Clave",
+            })
+            cols_lanz = ["Jugador", "Club", "Asist. ABP", "Centros OK", "% Centros", "P. Clave"]
+            if "Escudo" in df_lanz_ren.columns:
+                cols_lanz.insert(1, "Escudo")
+            df_lanz_show = df_lanz_ren[cols_lanz].copy()
+
+            st.dataframe(
+                df_lanz_show.style.format({"% Centros": "{:.1f}%"})
+                .set_properties(subset=["Jugador"], **{"font-weight": "bold"})
+                .set_properties(subset=["Asist. ABP"], **{"color": "#cfb45e", "font-weight": "bold"}),
+                column_config={"Escudo": config_columna_escudo("")},
+                hide_index=True,
+                width="stretch",
+            )
+        else:
+            st.info("Sin registros destacados de lanzadores para este filtro.")
 
 
 def _resumen_goles_asistencias(mid, equipo: str, df_jug: pd.DataFrame, df_tiros: pd.DataFrame) -> tuple[str, str]:
@@ -306,7 +868,6 @@ def _render_plantel_partido(mid, equipo: str, df_jug: pd.DataFrame, tiene_xg: bo
         height=alto_tabla,
     )
 
-    # Conector directo hacia la Ficha del Jugador elegido en este plantel
     jugs_plantel = list(dict.fromkeys(sub["jugador"].dropna().tolist()))
     if jugs_plantel:
         c_js, c_jb = st.columns([3.5, 1])
@@ -334,17 +895,23 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
 
     df = _preparar_equipos(df_eq)
     equipos_lista = sorted(df["equipo"].dropna().unique())
-    solo_clausura = (periodo == "Torneo Clausura") and (df["expected_goals"].fillna(0).sum() > 0)
+    solo_clausura = df["expected_goals"].fillna(0).sum() > 0
 
-    # Navegación de sub-vistas con estado compartido (permite saltar entre pestañas)
+    opciones_nav = [
+        "📊 Tablas de Liga",
+        "🔎 Ficha de Club",
+        "⚔️ Comparador",
+        "🔍 Buscador de Partidos",
+    ]
+    if solo_clausura:
+        opciones_nav.insert(3, "⚽ Pelota Parada (ABP)")
+
+    if st.session_state.get("eq_subvista_nav") not in opciones_nav:
+        st.session_state["eq_subvista_nav"] = opciones_nav[0]
+
     sub_eq = st.radio(
         "Vista de clubes",
-        options=[
-            "📊 Tablas de Liga",
-            "🔎 Ficha de Club",
-            "⚔️ Comparador",
-            "🔍 Buscador de Partidos",
-        ],
+        options=opciones_nav,
         horizontal=True,
         label_visibility="collapsed",
         key="eq_subvista_nav",
@@ -429,7 +996,6 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
             metricas_practicas = ["GF", "GC", "Pos %", "Tiros", "Al Arco", "Córners", "Atajadas", "Efec %"]
             def_x, def_y = "GF", "GC"
 
-        # Acceso directo a Ficha de Club desde Tablas de Liga
         c_ir_club, c_btn_club = st.columns([3.5, 1])
         with c_ir_club:
             club_ir_sel = st.selectbox(
@@ -459,7 +1025,6 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
             height=(len(resumen_tbl) * 35) + 42,
         )
 
-        # Explorador visual
         st.markdown('<div class="section-header">Explorador Visual (Eje X vs Eje Y)</div>', unsafe_allow_html=True)
         cx, cy = st.columns(2)
         with cx:
@@ -606,7 +1171,7 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
         )
         st.plotly_chart(fig_evo, width="stretch")
 
-        # ── Esquemas Tácticos (+ Origen de Remates solo en Clausura) ──
+        # ── Esquemas Tácticos (+ Origen de Remates y Zonas de Peligro) ──
         jug_club = df_jug[(df_jug["equipo"] == club) & (df_jug["formacion"].notna())]
         if solo_clausura:
             col_esq, col_tiros = st.columns(2)
@@ -631,21 +1196,66 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
 
             with col_tiros:
                 st.markdown('<div class="section-header">Origen de Remates y Goles</div>', unsafe_allow_html=True)
-                tiros_club = df_tiros[df_tiros["equipo"] == club].copy() if not df_tiros.empty else pd.DataFrame()
+                tiros_ref = df_tiros if (df_tiros is not None and not df_tiros.empty) else _cargar_tiros_fallback()
+                t_enr_club = _enriquecer_tiros_con_rival(tiros_ref, df, df_jug=df_jug)
+                tiros_club = t_enr_club[t_enr_club["equipo"] == club].copy() if not t_enr_club.empty else pd.DataFrame()
                 if not tiros_club.empty and "situacion" in tiros_club.columns:
                     tiros_club["Situación"] = (
-                        tiros_club["situacion"].astype(str).str.lower()
+                        tiros_club["_sit_low"]
                         .map(TRADUCCION_SITUACION).fillna(tiros_club["situacion"].astype(str).str.capitalize())
                     )
                     res_sit = (
                         tiros_club.groupby("Situación", as_index=False)
-                        .agg(Remates=("xg", "count"), Goles=("es_gol", "sum"), xG=("xg", "sum"), xGOT=("xgot", "sum"))
+                        .agg(Remates=("_xg", "count"), Goles=("_gol", "sum"), xG=("_xg", "sum"), xGOT=("_xgot", "sum"))
                         .sort_values("Remates", ascending=False)
                     )
                     res_sit["Goles"] = res_sit["Goles"].astype(int)
                     st.dataframe(res_sit.style.format({"xG": "{:.2f}", "xGOT": "{:.2f}"}), hide_index=True, width="stretch")
                 else:
                     st.info("Sin datos de remates individuales.")
+
+            # Bloque visual de Zonas de Peligro y Pelota Parada del Club
+            if not tiros_club.empty:
+                st.markdown('<div class="section-header">🎯 Zonas de Peligro y Pelota Parada del Club</div>', unsafe_allow_html=True)
+                cz1, cz2 = st.columns([1.15, 1.0])
+                with cz1:
+                    _render_grafico_arco_zonas(tiros_club, titulo=f"Dónde remata {club} (Todos los tiros)")
+                with cz2:
+                    abp_club = tiros_club[tiros_club["_sit_low"].isin(SITUACIONES_ABP)].copy()
+                    abp_contra_club = t_enr_club[
+                        (t_enr_club["rival"] == club) & (t_enr_club["_sit_low"].isin(SITUACIONES_ABP))
+                    ].copy()
+
+                    g_abp_f = int(abp_club["_gol"].sum())
+                    xg_abp_f = float(abp_club["_xg"].sum())
+                    g_abp_c = int(abp_contra_club["_gol"].sum())
+                    xg_abp_c = float(abp_contra_club["_xg"].sum())
+
+                    df_abp_res = pd.DataFrame([
+                        {"Concepto": "Pelota Parada a Favor", "Remates": len(abp_club), "Goles": g_abp_f, "xG": xg_abp_f},
+                        {"Concepto": "Pelota Parada en Contra", "Remates": len(abp_contra_club), "Goles": g_abp_c, "xG": xg_abp_c},
+                    ])
+                    st.dataframe(
+                        df_abp_res.style.format({"xG": "{:.2f}"})
+                        .set_properties(subset=["Concepto"], **{"font-weight": "bold"}),
+                        hide_index=True,
+                        width="stretch",
+                    )
+
+                    if not abp_club.empty and "jugador" in abp_club.columns:
+                        st.caption("PRINCIPALES REMATADORES DE PELOTA PARADA")
+                        top_abp_j = (
+                            abp_club.groupby("_pid", as_index=False)
+                            .agg(Jugador=("jugador", "last"), Remates=("_xg", "count"), Goles=("_gol", "sum"), xG=("_xg", "sum"))
+                            .sort_values(["Goles", "xG", "Remates"], ascending=[False, False, False])
+                            .head(5)[["Jugador", "Remates", "Goles", "xG"]]
+                        )
+                        top_abp_j["Goles"] = top_abp_j["Goles"].astype(int)
+                        st.dataframe(
+                            top_abp_j.style.format({"xG": "{:.2f}"}),
+                            hide_index=True,
+                            width="stretch",
+                        )
         else:
             st.markdown('<div class="section-header">Esquemas Tácticos Utilizados</div>', unsafe_allow_html=True)
             if not jug_club.empty:
@@ -675,7 +1285,6 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
         hist["Resultado"] = hist["goles_favor"].astype(int).astype(str) + " - " + hist["goles_contra"].astype(int).astype(str)
         hist["Condición"] = hist["condicion"].str.capitalize()
 
-        # Construir exactamente la misma etiqueta que usa el Buscador de Partidos
         hist["Label_Buscador"] = (
             hist["torneo"].astype(str)
             + " · "
@@ -808,7 +1417,13 @@ def render_equipos(df_eq: pd.DataFrame, df_jug: pd.DataFrame, df_tiros: pd.DataF
             st.plotly_chart(fig_comp, width="stretch")
 
     # =========================================================================
-    # VISTA 4: BUSCADOR DE PARTIDOS
+    # VISTA 4: PELOTA PARADA (ABP) Y ZONAS DE PELIGRO
+    # =========================================================================
+    elif sub_eq == "⚽ Pelota Parada (ABP)":
+        _render_pelota_parada_liga(df, df_tiros, df_jug)
+
+    # =========================================================================
+    # VISTA 5: BUSCADOR DE PARTIDOS
     # =========================================================================
     else:
         f1, f2 = st.columns([2, 2])
