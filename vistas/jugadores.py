@@ -573,6 +573,327 @@ def _render_rendimiento_partido(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, ti
             )
 
 
+def _metricas_por_posicion(pos_str: str, tiene_avanzadas: bool) -> list[tuple[str, str, bool]]:
+    """
+    Devuelve lista de (Etiqueta, columna_base, es_por_90) para el cálculo de similitud
+    y el radar de percentiles según la posición táctica.
+    """
+    pos_low = str(pos_str).lower()
+    if "arquero" in pos_low:
+        mets = [
+            ("Atajadas / 90'", "Atajadas", True),
+            ("Ataj. Área / 90'", "Ataj_Area", True),
+            ("Salidas / 90'", "Salidas_Arq", True),
+            ("Pases Ok / 90'", "Pases_Ok", True),
+            ("Pases %", "Pases_Pct", False),
+            ("Aéreos / 90'", "Aereos_Ok", True),
+        ]
+        if tiene_avanzadas:
+            mets.insert(1, ("Goles Evit. / 90'", "Goles_Evit", True))
+        return mets
+
+    if "defensor" in pos_low:
+        mets = [
+            ("Quites / 90'", "Quites_Ok", True),
+            ("Intercep. / 90'", "Intercep", True),
+            ("Recup. / 90'", "Recup", True),
+            ("Despejes / 90'", "Despejes", True),
+            ("Duelos %", "Duelos_Pct", False),
+            ("Aéreos / 90'", "Aereos_Ok", True),
+            ("Aéreos %", "Aereos_Pct", False),
+            ("Pases Ok / 90'", "Pases_Ok", True),
+            ("Pases %", "Pases_Pct", False),
+        ]
+        if tiene_avanzadas:
+            mets.append(("Cond. Prog. / 90'", "Cond_Prog", True))
+        return mets
+
+    if "mediocampista" in pos_low:
+        mets = [
+            ("Goles / 90'", "Goles", True),
+            ("Tiros / 90'", "Tiros", True),
+            ("Pases Clave / 90'", "Pases_Clave", True),
+            ("Asist. / 90'", "Asist", True),
+            ("Oc. Creadas / 90'", "Oc_Creadas", True),
+            ("Pases Ok / 90'", "Pases_Ok", True),
+            ("Pases %", "Pases_Pct", False),
+            ("Regates / 90'", "Regates_Ok", True),
+            ("Recup. / 90'", "Recup", True),
+            ("Quites / 90'", "Quites_Ok", True),
+            ("Duelos %", "Duelos_Pct", False),
+        ]
+        if tiene_avanzadas:
+            mets.insert(4, ("xA / 90'", "xA", True))
+            mets.insert(8, ("Cond. Prog. / 90'", "Cond_Prog", True))
+        return mets
+
+    # Delanteros / atacantes
+    mets = [
+        ("Goles / 90'", "Goles", True),
+        ("Tiros / 90'", "Tiros", True),
+        ("Al Arco / 90'", "Al_Arco", True),
+        ("Asist. / 90'", "Asist", True),
+        ("Pases Clave / 90'", "Pases_Clave", True),
+        ("Regates / 90'", "Regates_Ok", True),
+        ("Aéreos / 90'", "Aereos_Ok", True),
+        ("Duelos %", "Duelos_Pct", False),
+    ]
+    if tiene_avanzadas:
+        mets.insert(1, ("xG / 90'", "xG", True))
+        mets.insert(2, ("xGOT / 90'", "xGOT", True))
+        mets.insert(5, ("xA / 90'", "xA", True))
+    return mets
+
+
+def _render_jugadores_similares(df_jug: pd.DataFrame, tiene_avanzadas: bool):
+    df_agg = _agregar_jugadores(df_jug)
+    if df_agg.empty:
+        st.info("No hay datos suficientes de jugadores para el período seleccionado.")
+        return
+
+    max_min_global = int(df_agg["Minutos"].max())
+    default_min = min(270, max(90, max_min_global // 3))
+
+    c1, c2, c3 = st.columns([1.4, 1.8, 1.1])
+    equipos_opts = ["Todos los clubes"] + sorted(df_jug["equipo"].dropna().unique().tolist())
+
+    with c1:
+        club_busq = st.selectbox("Club del jugador base", equipos_opts, key="sim_club_sel")
+
+    df_cand = df_agg[df_agg["Minutos"] >= 90].copy()
+    if club_busq != "Todos los clubes":
+        df_cand = df_cand[df_cand["Equipo"].str.contains(club_busq, regex=False, na=False)].copy()
+
+    if df_cand.empty:
+        st.warning("No hay jugadores con al menos 90 minutos en ese club.")
+        return
+
+    df_cand = df_cand.sort_values("Minutos", ascending=False).reset_index(drop=True)
+    jugadores_opts = df_cand["Jugador"].tolist()
+
+    with c2:
+        jug_obj = st.selectbox("Jugador de referencia", jugadores_opts, key="sim_jug_obj")
+
+    with c3:
+        top_n = st.selectbox("Mostrar Top", [5, 10, 15], index=1, key="sim_top_n")
+
+    with st.expander("⚙️ Ajustes del algoritmo de similitud"):
+        a1, a2, a3 = st.columns([1.5, 1.5, 1.2])
+        with a1:
+            metodo_sim = st.radio(
+                "Criterio de comparación",
+                ["Híbrido (Estilo + Nivel)", "Estilo puro (Coseno)", "Producción exacta (Euclídea)"],
+                horizontal=False,
+                key="sim_metodo",
+                help="Híbrido combina perfil táctico (dirección) y volumen real (magnitud) para equilibrar estilo de juego y nivel de impacto.",
+            )
+        with a2:
+            min_min_pool = st.slider(
+                "Mínimo de minutos del universo a comparar",
+                90,
+                max(120, max_min_global),
+                default_min,
+                step=30,
+                key="sim_min_minutos",
+            )
+        with a3:
+            misma_pos = st.checkbox(
+                "Solo misma posición",
+                value=True,
+                key="sim_misma_pos",
+                help="Desactivalo si querés detectar jugadores de otra posición nominal que cumplen un rol estadístico parecido.",
+            )
+
+    row_obj = df_agg[df_agg["Jugador"] == jug_obj].iloc[0]
+    pos_obj = row_obj["Posicion"]
+    eq_obj_actual = _club_actual(row_obj["Equipo"])
+
+    pool = df_agg[(df_agg["Minutos"] >= min_min_pool) | (df_agg["Jugador"] == jug_obj)].copy()
+    if misma_pos:
+        pool = pool[pool["Posicion"] == pos_obj].copy()
+
+    pool = pool.reset_index(drop=True)
+    if len(pool) < 2:
+        st.warning("No hay suficientes jugadores en el universo seleccionado. Bajá el mínimo de minutos en Ajustes.")
+        return
+
+    metricas_def = _metricas_por_posicion(pos_obj, tiene_avanzadas)
+    cols_vector = []
+    mapa_etiquetas = {}
+    for etq, col_base, es_p90 in metricas_def:
+        if col_base not in pool.columns:
+            continue
+        col_vec = f"{col_base}_vec"
+        pool[col_vec] = pool[col_base] * pool["Factor_90"] if es_p90 else pool[col_base]
+        cols_vector.append(col_vec)
+        mapa_etiquetas[col_vec] = etq
+
+    # Matriz estandarizada (Z-Score)
+    X = pool[cols_vector].fillna(0.0).to_numpy(dtype=float)
+    medias = X.mean(axis=0)
+    stds = X.std(axis=0)
+    stds_safe = np.where(stds == 0, 1.0, stds)
+    Z = (X - medias) / stds_safe
+
+    idx_obj = pool[pool["Jugador"] == jug_obj].index[0]
+    v_obj = Z[idx_obj]
+
+    # Similitud de coseno directa [0, 1]
+    norm_obj = np.linalg.norm(v_obj)
+    norms = np.linalg.norm(Z, axis=1)
+    denom = np.where((norms * norm_obj) == 0, 1.0, norms * norm_obj)
+    cos_sim = np.clip((Z @ v_obj) / denom, 0.0, 1.0)
+
+    # Similitud euclídea calibrada (punto intermedio: Top 1-3 en 82-90%, Top 10 en 65-73%)
+    dists = np.linalg.norm(Z - v_obj, axis=1)
+    dist_norm = dists / np.sqrt(max(1, len(cols_vector)))
+    euc_sim = np.exp(-0.35 * dist_norm)
+
+    if "Híbrido" in metodo_sim:
+        pool["Similitud"] = (0.60 * cos_sim + 0.40 * euc_sim) * 100.0
+    elif "Coseno" in metodo_sim:
+        pool["Similitud"] = (cos_sim ** 1.15) * 100.0
+    else:
+        pool["Similitud"] = euc_sim * 100.0
+
+    similares = (
+        pool[pool["Jugador"] != jug_obj]
+        .sort_values(by=["Similitud", "Nota"], ascending=[False, False])
+        .head(top_n)
+        .reset_index(drop=True)
+    )
+
+    if similares.empty:
+        st.info("No se encontraron jugadores similares con los filtros actuales.")
+        return
+
+    top1 = similares.iloc[0]
+    st.markdown(f"""
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; background:#141418; border:1px solid #26262d; border-left:4px solid {RED}; border-radius:10px; padding:12px 16px; margin:8px 0 14px 0;">
+        <div style="display:flex; align-items:center; gap:14px;">
+            {img_escudo_html(eq_obj_actual, 44)}
+            <div>
+                <div style="font-size:0.74rem; color:#8b8b95; text-transform:uppercase; letter-spacing:0.8px;">Perfil de referencia · {pos_obj}</div>
+                <div style="font-family:'Oswald',sans-serif; font-size:1.5rem; color:#ffffff; line-height:1.1;">{jug_obj.upper()}</div>
+                <div style="font-size:0.8rem; color:#a0a0a8;">{row_obj['Equipo']} · {int(row_obj['Minutos'])}' jugados · Nota {row_obj['Nota']:.2f}</div>
+            </div>
+        </div>
+        <div style="text-align:right;">
+            <div style="font-size:0.74rem; color:#8b8b95; text-transform:uppercase; letter-spacing:0.8px;">Match más cercano</div>
+            <div style="font-size:1.15rem; font-weight:800; color:#10b981;">{top1['Jugador']} ({top1['Similitud']:.1f}%)</div>
+            <div style="font-size:0.78rem; color:#8b8b95;">{_club_actual(top1['Equipo'])} · {int(top1['Minutos'])}'</div>
+        </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # ── Tabla de Ranking de Similares ──
+    st.markdown('<div class="section-header">🧬 Ranking de Jugadores Similares</div>', unsafe_allow_html=True)
+    cols_tabla = ["Jugador", "Equipo", "Posicion", "Minutos", "Nota", "Similitud"] + cols_vector[:6]
+    df_tbl = similares[cols_tabla].copy()
+    df_tbl.insert(0, "#", df_tbl.index + 1)
+    df_tbl.insert(
+        df_tbl.columns.get_loc("Equipo"),
+        "Escudo",
+        df_tbl["Equipo"].map(lambda x: escudo_base64(_club_actual(x))),
+    )
+    df_tbl = df_tbl.rename(columns={"Posicion": "Pos", "Minutos": "Min'", **mapa_etiquetas})
+
+    fmt_sim = {"Nota": "{:.2f}", "Similitud": "{:.1f}%"}
+    for cv in cols_vector[:6]:
+        etq_c = mapa_etiquetas[cv]
+        fmt_sim[etq_c] = "{:.1f}%" if "%" in etq_c else "{:.2f}"
+
+    _barra_acceso_ficha(df_tbl["Jugador"].tolist(), key_prefix="sim_ficha_rapida")
+
+    st.dataframe(
+        df_tbl.style.format(fmt_sim)
+        .set_properties(subset=["#"], **{"color": RED, "font-weight": "bold"})
+        .set_properties(subset=["Jugador"], **{"font-weight": "bold"})
+        .set_properties(subset=["Similitud"], **{"color": "#10b981", "font-weight": "bold"})
+        .set_properties(subset=["Nota"], **{"color": "#cfb45e", "font-weight": "bold"}),
+        column_config={"Escudo": config_columna_escudo("")},
+        hide_index=True,
+        width="stretch",
+        height=min(430, (len(df_tbl) * 35) + 42),
+    )
+
+    # ── Comparación Visual Directa (Radar Superpuesto + Tabla Mano a Mano) ──
+    st.markdown('<div class="section-header">📡 Comparativa Directa de Perfil</div>', unsafe_allow_html=True)
+    opciones_comp = [f"#{i+1} · {r['Jugador']} ({_club_actual(r['Equipo'])}) — {r['Similitud']:.1f}%" for i, r in similares.iterrows()]
+    sel_gemelo = st.selectbox("Elegí un jugador del ranking para superponer su radar", opciones_comp, key="sim_gemelo_sel")
+    idx_gemelo = opciones_comp.index(sel_gemelo)
+    row_gemelo = similares.iloc[idx_gemelo]
+    jug_gemelo = row_gemelo["Jugador"]
+
+    col_rad, col_det = st.columns([1.35, 1.0])
+
+    with col_rad:
+        categorias_rad = [mapa_etiquetas[c] for c in cols_vector]
+        fig_rad = go.Figure()
+
+        for nombre_p, row_p, color_p in [
+            (jug_obj, pool.iloc[idx_obj], RED),
+            (jug_gemelo, row_gemelo, "#3b82f6"),
+        ]:
+            vals_pct = []
+            vals_reales = []
+            for cv in cols_vector:
+                serie = pool[cv]
+                val = float(row_p[cv])
+                pct = float((serie <= val).mean() * 100.0) if len(serie) > 1 else 50.0
+                vals_pct.append(round(pct, 1))
+                vals_reales.append(val)
+
+            fig_rad.add_trace(go.Scatterpolar(
+                r=vals_pct + [vals_pct[0]],
+                theta=categorias_rad + [categorias_rad[0]],
+                fill="toself",
+                name=nombre_p,
+                line=dict(color=color_p, width=2.5),
+                customdata=vals_reales + [vals_reales[0]],
+                hovertemplate="<b>%{theta}</b><br>Percentil: %{r:.0f}<br>Valor: %{customdata:.2f}<extra></extra>",
+            ))
+
+        radar_layout = {
+            **PLOT_LAYOUT,
+            "margin": dict(l=75, r=75, t=65, b=55),
+            "height": 470,
+            "polar": dict(
+                bgcolor="rgba(0,0,0,0)",
+                radialaxis=dict(visible=True, range=[0, 100], gridcolor=GRID, tickfont=dict(size=9, color=AXIS_TXT)),
+                angularaxis=dict(gridcolor=GRID, tickfont=dict(size=10.5, color="#ececf0")),
+            ),
+            "legend": dict(orientation="h", y=1.14, x=0.5, xanchor="center", font=dict(size=12, color="#ffffff")),
+        }
+        fig_rad.update_layout(**radar_layout)
+        st.plotly_chart(fig_rad, width="stretch")
+
+    with col_det:
+        filas_mano = [
+            {"Métrica": "Club", jug_obj: _club_actual(row_obj["Equipo"]), jug_gemelo: _club_actual(row_gemelo["Equipo"])},
+            {"Métrica": "Minutos", jug_obj: str(int(row_obj["Minutos"])), jug_gemelo: str(int(row_gemelo["Minutos"]))},
+            {"Métrica": "Nota SofaScore", jug_obj: f"{row_obj['Nota']:.2f}", jug_gemelo: f"{row_gemelo['Nota']:.2f}"},
+        ]
+        row_obj_vec = pool.iloc[idx_obj]
+        for cv in cols_vector:
+            etq_m = mapa_etiquetas[cv]
+            fmt_m = "{:.1f}%" if "%" in etq_m else "{:.2f}"
+            filas_mano.append({
+                "Métrica": etq_m,
+                jug_obj: fmt_m.format(float(row_obj_vec[cv])),
+                jug_gemelo: fmt_m.format(float(row_gemelo[cv])),
+            })
+
+        df_mano = pd.DataFrame(filas_mano)
+        st.dataframe(
+            df_mano.style.set_properties(subset=[jug_obj], **{"color": "#ff6b81", "font-weight": "bold"})
+            .set_properties(subset=[jug_gemelo], **{"color": "#60a5fa", "font-weight": "bold"}),
+            hide_index=True,
+            width="stretch",
+            height=(len(df_mano) * 35) + 42,
+        )
+
+
 def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str = "Temporada Completa"):
     if df_jug.empty:
         st.warning("No hay datos de jugadores para el período seleccionado.")
@@ -588,6 +909,7 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
             "🔎 Ficha de Jugador",
             "🎯 Rendimiento por Partido",
             "⚔️ Comparador",
+            "🧬 Jugadores Similares",
             "🏆 Líderes por Fecha",
         ],
         horizontal=True,
@@ -1112,7 +1434,13 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
                 st.dataframe(df_c, hide_index=True, width="stretch", height=(len(df_c) * 36) + 42)
 
     # =========================================================================
-    # VISTA 5: LÍDERES POR FECHA
+    # VISTA 5: JUGADORES SIMILARES
+    # =========================================================================
+    elif sub_vista == "🧬 Jugadores Similares":
+        _render_jugadores_similares(df_jug, tiene_avanzadas)
+
+    # =========================================================================
+    # VISTA 6: LÍDERES POR FECHA
     # =========================================================================
     else:
         df_vf = df_jug[df_jug["minutesPlayed"].fillna(0) > 0].copy()
@@ -1255,4 +1583,5 @@ def render_jugadores(df_jug: pd.DataFrame, df_tiros: pd.DataFrame, periodo: str 
             key_prefix="lid_del_ficha",
         )
 
-    _render_glosario_jugadores()
+    if sub_vista != "🧬 Jugadores Similares":
+        _render_glosario_jugadores()
