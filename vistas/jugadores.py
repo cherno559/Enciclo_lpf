@@ -662,7 +662,9 @@ def _render_jugadores_similares(df_jug: pd.DataFrame, tiene_avanzadas: bool):
 
     df_cand = df_agg[df_agg["Minutos"] >= 90].copy()
     if club_busq != "Todos los clubes":
-        df_cand = df_cand[df_cand["Equipo"].str.contains(club_busq, regex=False, na=False)].copy()
+        df_cand = df_cand[
+            df_cand["Equipo"].apply(lambda eq: club_busq in [p.strip() for p in str(eq).split(" / ")])
+        ].copy()
 
     if df_cand.empty:
         st.warning("No hay jugadores con al menos 90 minutos en ese club.")
