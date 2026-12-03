@@ -245,25 +245,25 @@ def _calcular_lanzadores_abp(t_abp: pd.DataFrame, df_jug: pd.DataFrame, club_foc
 
 
 def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución de Remates en el Arco"):
-    """Visualiza sobre un arco esquemático hacia dónde van los remates y goles (separando goles adentro y fallos afuera)."""
+    """Visualiza sobre un arco esquemático hacia dónde van los remates y goles (mostrando goles y efectividad sin hover)."""
     if df_t.empty or "zona_arco" not in df_t.columns:
         return
 
     coords_adentro = {
-        "top-left": (-2.45, 1.98, "Ángulo Izq."),
-        "high-left": (-2.45, 1.98, "Ángulo Izq."),
-        "top-centre": (0.0, 1.98, "Arriba Centro"),
-        "high-centre": (0.0, 1.98, "Arriba Centro"),
-        "high": (0.0, 1.98, "Arriba Centro"),
-        "top-right": (2.45, 1.98, "Ángulo Der."),
-        "high-right": (2.45, 1.98, "Ángulo Der."),
-        "low-left": (-2.45, 0.58, "Abajo Izq."),
-        "bottom-left": (-2.45, 0.58, "Abajo Izq."),
+        "top-left": (-2.45, 1.92, "Ángulo Izq."),
+        "high-left": (-2.45, 1.92, "Ángulo Izq."),
+        "top-centre": (0.0, 1.92, "Arriba Centro"),
+        "high-centre": (0.0, 1.92, "Arriba Centro"),
+        "high": (0.0, 1.92, "Arriba Centro"),
+        "top-right": (2.45, 1.92, "Ángulo Der."),
+        "high-right": (2.45, 1.92, "Ángulo Der."),
+        "low-left": (-2.45, 0.62, "Abajo Izq."),
+        "bottom-left": (-2.45, 0.62, "Abajo Izq."),
         "left": (-2.95, 1.25, "Junto al Palo Izq."),
-        "low-centre": (0.0, 0.58, "Abajo Centro"),
-        "bottom-centre": (0.0, 0.58, "Abajo Centro"),
-        "low-right": (2.45, 0.58, "Abajo Der."),
-        "bottom-right": (2.45, 0.58, "Abajo Der."),
+        "low-centre": (0.0, 0.62, "Abajo Centro"),
+        "bottom-centre": (0.0, 0.62, "Abajo Centro"),
+        "low-right": (2.45, 0.62, "Abajo Der."),
+        "bottom-right": (2.45, 0.62, "Abajo Der."),
         "right": (2.95, 1.25, "Junto al Palo Der."),
     }
 
@@ -274,10 +274,10 @@ def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución 
         "close-left": (-4.35, 1.25, "Cerca Palo Izq."),
         "close-right": (4.35, 1.25, "Cerca Palo Der."),
         "close-high": (0.0, 2.82, "Cerca por Arriba"),
-        "high": (0.0, 3.22, "Por Arriba"),
-        "high-centre": (0.0, 3.22, "Por Arriba"),
-        "high-left": (-3.25, 3.12, "Afuera Arriba Izq."),
-        "high-right": (3.25, 3.12, "Afuera Arriba Der."),
+        "high": (0.0, 3.28, "Por Arriba"),
+        "high-centre": (0.0, 3.28, "Por Arriba"),
+        "high-left": (-3.25, 3.16, "Afuera Arriba Izq."),
+        "high-right": (3.25, 3.16, "Afuera Arriba Der."),
         "left": (-4.85, 0.72, "Desviado Izq."),
         "wide-left": (-4.85, 0.72, "Desviado Izq."),
         "right": (4.85, 0.72, "Desviado Der."),
@@ -292,8 +292,14 @@ def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución 
         es_g = bool(df_t.loc[idx, "_gol"])
         if es_g:
             mapa = coords_adentro
+            adentro = True
         else:
-            mapa = coords_afuera if z_val in coords_afuera else coords_adentro
+            if z_val in coords_afuera:
+                mapa = coords_afuera
+                adentro = False
+            else:
+                mapa = coords_adentro
+                adentro = True
 
         if z_val in mapa:
             cx, cy, etq = mapa[z_val]
@@ -301,6 +307,7 @@ def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución 
                 "Zona": etq,
                 "cx": cx,
                 "cy": cy,
+                "adentro": adentro,
                 "xg": float(df_t.loc[idx, "_xg"]),
                 "gol": int(es_g),
             })
@@ -309,61 +316,89 @@ def _render_grafico_arco_zonas(df_t: pd.DataFrame, titulo: str = "Distribución 
         return
 
     df_z = pd.DataFrame(registros)
-    grp = df_z.groupby(["Zona", "cx", "cy"], as_index=False).agg(
+    grp = df_z.groupby(["Zona", "cx", "cy", "adentro"], as_index=False).agg(
         Remates=("xg", "count"),
         Goles=("gol", "sum"),
         xG=("xg", "sum"),
     )
     tot_rem = max(1, len(df_t))
     grp["Pct"] = grp["Remates"] / tot_rem * 100.0
+    grp["Conv"] = np.where(grp["Remates"] > 0, grp["Goles"] / grp["Remates"] * 100.0, 0.0)
+
+    # Etiqueta directa en la burbuja: Remates arriba + Goles (% efectividad) abajo si hubo goles
+    etiquetas_burbuja = []
+    for _, r in grp.iterrows():
+        rem_i = int(r["Remates"])
+        gol_i = int(r["Goles"])
+        if gol_i > 0:
+            etiquetas_burbuja.append(
+                f"<b>{rem_i}</b><br><span style='font-size:9.5px; color:#6ee7b7;'>{gol_i}G ({r['Conv']:.0f}%)</span>"
+            )
+        else:
+            etiquetas_burbuja.append(f"<b>{rem_i}</b>")
+    grp["Label_Burbuja"] = etiquetas_burbuja
 
     fig = go.Figure()
 
+    # Fondo y red del arco
     fig.add_shape(type="rect", x0=-3.66, y0=0, x1=3.66, y1=2.44, fillcolor="rgba(255,255,255,0.03)", line=dict(width=0))
     for gx in np.linspace(-3.0, 3.0, 7):
         fig.add_shape(type="line", x0=gx, y0=0, x1=gx, y1=2.44, line=dict(color="rgba(255,255,255,0.05)", width=1))
     for gy in [0.6, 1.2, 1.8]:
         fig.add_shape(type="line", x0=-3.66, y0=gy, x1=3.66, y1=gy, line=dict(color="rgba(255,255,255,0.05)", width=1))
 
+    # Línea de fondo y postes blancos
     fig.add_shape(type="line", x0=-5.5, y0=0, x1=5.5, y1=0, line=dict(color="#4a4a52", width=2))
     fig.add_shape(type="line", x0=-3.66, y0=0, x1=-3.66, y1=2.44, line=dict(color="#ffffff", width=4))
     fig.add_shape(type="line", x0=3.66, y0=0, x1=3.66, y1=2.44, line=dict(color="#ffffff", width=4))
     fig.add_shape(type="line", x0=-3.72, y0=2.44, x1=3.72, y1=2.44, line=dict(color="#ffffff", width=4))
 
     max_rem = max(1, int(grp["Remates"].max()))
-    sizes = 18 + (grp["Remates"] / max_rem) * 34
+    base_size = np.where(grp["Goles"] > 0, 34, 22)
+    sizes = base_size + (grp["Remates"] / max_rem) * 32
 
     fig.add_trace(go.Scatter(
         x=grp["cx"],
         y=grp["cy"],
         mode="markers+text",
-        text=grp["Remates"].astype(str),
+        text=grp["Label_Burbuja"],
         textposition="middle center",
         textfont=dict(color="#ffffff", size=11, family="Oswald, sans-serif"),
         marker=dict(
             size=sizes,
-            color=grp["Goles"],
-            colorscale=[[0, "#27272f"], [0.35, "#991b1b"], [1, RED]],
-            line=dict(color="#ffffff", width=1.5),
+            color=grp["Conv"],
+            colorscale=[[0.0, "#23232a"], [0.01, "#7f1d1d"], [0.22, "#b91c1c"], [0.45, RED]],
+            cmin=0,
+            cmax=45,
+            line=dict(color=np.where(grp["Goles"] > 0, "#ffffff", "#6b7280"), width=1.5),
             showscale=False,
         ),
-        customdata=np.stack([grp["Zona"], grp["Remates"], grp["Pct"], grp["Goles"], grp["xG"]], axis=-1),
+        customdata=np.stack([grp["Zona"], grp["Remates"], grp["Pct"], grp["Goles"], grp["Conv"], grp["xG"]], axis=-1),
         hovertemplate=(
             "<b>%{customdata[0]}</b><br>"
-            "Remates: %{customdata[1]} (%{customdata[2]:.1f}%)<br>"
-            "Goles: %{customdata[3]} · xG: %{customdata[4]:.2f}<extra></extra>"
+            "Remates: %{customdata[1]} (%{customdata[2]:.1f}% del total)<br>"
+            "Goles: %{customdata[3]} (Efectividad: %{customdata[4]:.1f}%)<br>"
+            "xG acumulado: %{customdata[5]:.2f}<extra></extra>"
         ),
     ))
 
+    tot_goles_arco = int(grp["Goles"].sum())
+    tot_al_arco = int(grp[grp["adentro"]]["Remates"].sum())
     n_bloq = int((z_series == "blocked").sum())
-    sub_bloq = f" (además {n_bloq} bloqueados antes del arco)" if n_bloq > 0 else ""
+    sub_resumen = f" · {tot_goles_arco} goles en {tot_al_arco} tiros al arco"
+    if n_bloq > 0:
+        sub_resumen += f" (+{n_bloq} bloqueados)"
 
     fig.update_layout(
         **PLOT_LAYOUT,
-        title=dict(text=f"{titulo}{sub_bloq}", font=dict(size=13, color="#ececf0"), x=0.01),
-        height=320,
+        title=dict(
+            text=f"{titulo}<span style='font-size:11px; color:#8b8b95; font-weight:400;'>{sub_resumen}</span>",
+            font=dict(size=13, color="#ececf0"),
+            x=0.01,
+        ),
+        height=350,
         xaxis=dict(range=[-5.6, 5.6], visible=False, fixedrange=True),
-        yaxis=dict(range=[-0.25, 3.75], visible=False, fixedrange=True),
+        yaxis=dict(range=[-0.25, 3.85], visible=False, fixedrange=True),
         showlegend=False,
     )
     st.plotly_chart(fig, width="stretch")

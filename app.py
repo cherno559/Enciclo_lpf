@@ -321,6 +321,22 @@ if not df_eq.empty:
         div[data-testid="stRadio"] > div[role="radiogroup"] label > div:first-child {
             display: none;
         }
+
+        /* Barra flotante nativa siempre visible arriba a la derecha en todas las tablas */
+        [data-testid="stDataFrame"] [data-testid="stElementToolbar"],
+        [data-testid="stElementToolbar"] {
+            opacity: 1 !important;
+            visibility: visible !important;
+            top: -12px !important;
+            right: 6px !important;
+            background-color: #17171c !important;
+            border: 1px solid #26262d !important;
+            border-radius: 6px !important;
+            z-index: 20 !important;
+        }
+        [data-testid="stDataFrame"] {
+            padding-top: 14px !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
