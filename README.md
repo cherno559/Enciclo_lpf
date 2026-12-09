@@ -14,7 +14,6 @@ Plataforma web de analítica avanzada, scouting y simulación probabilística pa
 
 ## 📸 Vista previa de la plataforma
 
-> **Nota de configuración:** Guardá las 4 capturas seleccionadas dentro de la carpeta `assets/screenshots/` de tu repositorio con los nombres indicados abajo para que se rendericen automáticamente en GitHub.
 
 ### 1. Ficha de Club y Evolución de Rendimiento
 ![Ficha de Club](assets/screenshots/ficha_club.png)
